@@ -58,6 +58,7 @@ def load_config() -> dict:
         "model": "deepseek-flash",
         "base_url": "https://api.deepseek.com/chat/completions",
         "direction": "en2zh",
+        "theme": "system",
         "glossary": [],
         "transcript_dir": os.path.expanduser("~/Documents/MeetingTranscripts"),
     }
@@ -172,6 +173,7 @@ class MeetingWorker:
                 "key_masked": masked,
                 "model": self.cfg.get("model", "deepseek-flash"),
                 "direction": self.cfg.get("direction", "en2zh"),
+                "theme": self.cfg.get("theme", "system"),
                 "glossary": self.cfg.get("glossary", []),
                 "transcript_dir": self.cfg.get("transcript_dir", ""),
             }
@@ -421,7 +423,7 @@ class MeetingWorker:
             patch = obj.get("config", {})
             if isinstance(patch, dict):
                 with self.cfg_lock:
-                    for key in ("model", "direction", "glossary", "base_url", "transcript_dir"):
+                    for key in ("model", "direction", "theme", "glossary", "base_url", "transcript_dir"):
                         if key in patch:
                             self.cfg[key] = patch[key]
                     if "api_key" in patch and str(patch["api_key"]).strip():

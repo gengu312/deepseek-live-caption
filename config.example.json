@@ -3,6 +3,7 @@
   "model": "deepseek-flash",
   "base_url": "https://api.deepseek.com/chat/completions",
   "direction": "en2zh",
+  "theme": "system",
   "glossary": [
     "ERP",
     "MES",

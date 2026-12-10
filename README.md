@@ -29,7 +29,24 @@
 
 ## 团队上手安装指南（首次约 5 分钟）
 
-### 第 1 步：安装基础依赖
+### 方式一：直接下载安装包（推荐，免装 Xcode 编译器）
+
+1. 前往 [**GitHub Releases**](https://github.com/gengu312/deepseek-live-caption/releases/latest) 下载最新版 **`DeepSeek-Live-Caption-v*-arm64.dmg`**。
+2. 双击 `.dmg`，将 **`DeepSeek 实时字幕.app`** 拖进右侧 **`Applications`** 文件夹。
+3. 首次打开若 macOS 提示“无法验证开发者”（个人开源软件未购苹果开发者签名），在终端执行一次解除隔离属性后即可正常打开：
+   ```bash
+   xattr -cr "/Applications/DeepSeek 实时字幕.app"
+   ```
+4. 安装本地语音运行时与模型（只需执行一次）：
+   ```bash
+   brew install uv ffmpeg
+   uv tool install mlx-audio
+   HF_ENDPOINT=https://hf-mirror.com uvx --from huggingface_hub hf download \
+     mlx-community/Qwen3-ASR-1.7B-bf16 \
+     --local-dir ~/.local/share/models/asr/Qwen3-ASR-1.7B-bf16
+   ```
+
+### 方式二：从源码一键编译安装
 
 打开终端（Terminal），依次执行：
 
@@ -107,6 +124,7 @@ chmod +x build.sh
 | **翻译方向** | `英 → 中` / `自动 → 中` / `中 → 英` | 全英文外宾会议选 **`英 → 中`**（锁定语言识别最快最准）；中英混杂会议选 **`自动 → 中`** |
 | **`🛡 投屏隐身：开`** | 控制窗口是否对共享屏幕/录屏软件隐藏 | **强烈建议保持开启**：你在 Zoom / Meet 共享整个屏幕演示产品时，对方完全看不到这个悬浮窗 |
 | **`双语原文：开`** | 译文下方是否显示英文原文 | 建议开启，遇到专有名词或口音词时可一眼核对原文 |
+| **`◐ 跟随` / `🌙 深色` / `☀ 浅色`** | 一键切换深浅色外观（支持跟随 macOS 系统自动切换） | 按个人习惯与会议室光线自由切换，标题栏与字幕卡片同步变色 |
 | **`A-` / `A+`** | 调整中文字号（16px ~ 42px） | 按屏幕分辨率调到顺眼大小；窗口边缘可自由拖拽缩放 |
 | **`音量` 指示条** | 实时显示当前捕获到的声音电平 | **排障第一眼看这里**：对方说话时绿条跳动即代表系统收音正常 |
 | **`📄 逐字稿`** | 在访达中一键定位当前会议 Markdown 逐字稿 | 每次打开软件会自动在 `~/Documents/MeetingTranscripts/` 创建带时间戳的双语 `.md` 文件，每句实时写入不丢失 |

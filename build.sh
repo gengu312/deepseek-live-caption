@@ -2,11 +2,19 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VERSION="${VERSION:-1.0.0}"
 APP_NAME="DeepSeek 实时字幕.app"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 APP_PATH="$INSTALL_DIR/$APP_NAME"
+MAKE_DMG=0
 
-echo "Building $APP_PATH from $ROOT_DIR ..."
+for arg in "$@"; do
+  case "$arg" in
+    --dmg) MAKE_DMG=1 ;;
+  esac
+done
+
+echo "Building $APP_PATH (v$VERSION) from $ROOT_DIR ..."
 pkill -x "DeepSeekLiveCaption" 2>/dev/null || true
 sleep 0.3
 
@@ -26,7 +34,14 @@ cp "$ROOT_DIR/src/ui.html" "$APP_PATH/Contents/Resources/ui.html"
 cp "$ROOT_DIR/src/worker.py" "$APP_PATH/Contents/Resources/worker.py"
 chmod +x "$APP_PATH/Contents/Resources/worker.py"
 
-cat << 'EOF' > "$APP_PATH/Contents/Info.plist"
+ICON_PLIST_ENTRY=""
+if [ -f "$ROOT_DIR/assets/AppIcon.icns" ]; then
+  cp "$ROOT_DIR/assets/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"
+  ICON_PLIST_ENTRY="  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>"
+fi
+
+cat << EOF > "$APP_PATH/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -38,13 +53,14 @@ cat << 'EOF' > "$APP_PATH/Contents/Info.plist"
   <key>CFBundleIdentifier</key>
   <string>com.local.deepseek-live-caption</string>
   <key>CFBundleVersion</key>
-  <string>1.0.0</string>
+  <string>${VERSION}</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>${VERSION}</string>
   <key>CFBundleExecutable</key>
   <string>DeepSeekLiveCaption</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+${ICON_PLIST_ENTRY}
   <key>LSMinimumSystemVersion</key>
   <string>14.2</string>
   <key>NSHighResolutionCapable</key>
@@ -58,4 +74,20 @@ cat << 'EOF' > "$APP_PATH/Contents/Info.plist"
 EOF
 
 codesign --force --deep --sign - "$APP_PATH"
-echo "Done: $APP_PATH"
+echo "Built & signed: $APP_PATH"
+
+if [ "$MAKE_DMG" -eq 1 ]; then
+  DIST_DIR="$ROOT_DIR/dist"
+  STAGE_DIR="$DIST_DIR/dmg_stage"
+  DMG_PATH="$DIST_DIR/DeepSeek-Live-Caption-v${VERSION}-arm64.dmg"
+  rm -rf "$STAGE_DIR" "$DMG_PATH"
+  mkdir -p "$STAGE_DIR"
+  ditto "$APP_PATH" "$STAGE_DIR/$APP_NAME"
+  ln -s /Applications "$STAGE_DIR/Applications"
+  hdiutil create -volname "DeepSeek 实时字幕 v${VERSION}" \
+    -srcfolder "$STAGE_DIR" \
+    -ov -format UDZO \
+    "$DMG_PATH"
+  rm -rf "$STAGE_DIR"
+  echo "Created DMG: $DMG_PATH"
+fi

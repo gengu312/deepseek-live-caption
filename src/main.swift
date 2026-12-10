@@ -413,9 +413,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             defer: false
         )
         window.title = "DeepSeek 实时同传字幕"
-        window.appearance = NSAppearance(named: .darkAqua)
         window.titlebarAppearsTransparent = true
-        window.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.10, alpha: 0.94)
+        applyWindowTheme("system")
         window.isOpaque = false
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -434,6 +433,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.contentView?.addSubview(webView)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func applyWindowTheme(_ theme: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let win = self?.window else { return }
+            switch theme {
+            case "light":
+                win.appearance = NSAppearance(named: .aqua)
+                win.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 0.95)
+            case "dark":
+                win.appearance = NSAppearance(named: .darkAqua)
+                win.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.10, alpha: 0.94)
+            default:
+                win.appearance = nil
+                let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                win.backgroundColor = isDark
+                    ? NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.10, alpha: 0.94)
+                    : NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 0.95)
+            }
+        }
     }
 
     private func setupAudioCallbacks() {
@@ -506,6 +525,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             if (obj["type"] as? String) == "ready" {
                 lastReadyEvent = obj
+                if let cfg = obj["config_public"] as? [String: Any],
+                   let theme = cfg["theme"] as? String {
+                    applyWindowTheme(theme)
+                }
             }
             pushToWeb(obj)
         }
@@ -556,6 +579,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         case "set_hide_share":
             let hide = (body["value"] as? Bool) ?? true
             window.sharingType = hide ? .none : .readOnly
+        case "set_theme":
+            let theme = (body["value"] as? String) ?? "system"
+            applyWindowTheme(theme)
+            sendWorkerJSON(["cmd": "set_config", "config": ["theme": theme]])
         case "test_sample":
             sendWorkerJSON(["cmd": "test_sample"])
         case "save_config":
