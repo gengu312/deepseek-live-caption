@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DeepSeek 实时同传字幕</title>
+<style>
+  :root {
+    --bg: rgba(15, 18, 25, 0.90);
+    --surface: rgba(27, 32, 44, 0.94);
+    --border: rgba(255, 255, 255, 0.11);
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --red: #ef4444;
+    --amber: #f59e0b;
+    --zh-size: 24px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif;
+    overflow: hidden;
+    user-select: text;
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    background: rgba(12, 15, 22, 0.92);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+    user-select: none;
+  }
+  .btn {
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text);
+    padding: 5px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 0.15s, border-color 0.15s;
+    white-space: nowrap;
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.12); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-start { background: #16a34a; border-color: #22c55e; font-weight: 600; }
+  .btn-start:hover { background: #15803d; }
+  .btn-stop { background: #dc2626; border-color: #ef4444; font-weight: 600; }
+  .btn-stop:hover { background: #b91c1c; }
+  .btn-active { background: rgba(56, 189, 248, 0.22); border-color: rgba(56, 189, 248, 0.65); color: #bae6fd; }
+  select.ctrl {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 12px;
+    outline: none;
+  }
+  select.ctrl option { background: #131823; color: #f8fafc; }
+  .spacer { flex: 1; }
+  .status-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 14px;
+    background: rgba(15, 19, 28, 0.85);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    font-size: 11.5px;
+    color: var(--muted);
+    user-select: none;
+  }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--amber);
+    flex-shrink: 0;
+  }
+  .dot.ready { background: var(--green); }
+  .dot.live { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+  .meter-wrap {
+    width: 96px; height: 6px; border-radius: 99px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .meter-fill {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg, #22c55e, #38bdf8, #f59e0b);
+    transition: width 0.08s linear;
+  }
+  .status-text {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .feed {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    scroll-behavior: smooth;
+  }
+  .empty {
+    margin: auto;
+    text-align: center;
+    color: var(--muted);
+    max-width: 580px;
+    line-height: 1.75;
+    font-size: 13px;
+  }
+  .empty strong { color: #e2e8f0; }
+  .card {
+    background: rgba(26, 32, 46, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 10px 14px;
+    transition: border-color 0.2s;
+  }
+  .card.latest {
+    background: rgba(28, 38, 58, 0.88);
+    border-color: rgba(56, 189, 248, 0.42);
+  }
+  .meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .zh {
+    font-size: var(--zh-size);
+    line-height: 1.42;
+    font-weight: 600;
+    color: #ffffff;
+    letter-spacing: 0.01em;
+  }
+  .zh.pending {
+    color: #94a3b8;
+    font-weight: 400;
+    font-size: calc(var(--zh-size) * 0.78);
+  }
+  .en {
+    margin-top: 4px;
+    font-size: max(13px, calc(var(--zh-size) * 0.58));
+    line-height: 1.45;
+    color: #cbd5e1;
+  }
+  .en.hidden { display: none; }
+  .drawer-backdrop {
+    position: fixed; inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+  }
+  .drawer-backdrop.open { display: flex; }
+  .drawer {
+    width: min(520px, 92vw);
+    max-height: 86vh;
+    overflow-y: auto;
+    background: #141925;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+  }
+  .drawer h3 { font-size: 16px; margin-bottom: 12px; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; color: #cbd5e1; margin-bottom: 5px; }
+  .field input, .field textarea, .field select {
+    width: 100%;
+    background: #0c1018;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    color: #f8fafc;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+  }
+  .field textarea { min-height: 82px; resize: vertical; line-height: 1.5; }
+  .hint { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+  .drawer-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="toolbar">
+    <button id="btnToggle" class="btn btn-start" disabled>▶ 开始监听</button>
+    <select id="selSource" class="ctrl" title="选择音频来源">
+      <option value="system">仅系统声音（Zoom/Meet）</option>
+      <option value="both">系统声音 + 麦克风</option>
+    </select>
+    <select id="selDir" class="ctrl" title="翻译方向">
+      <option value="en2zh">英 → 中</option>
+      <option value="auto2zh">自动 → 中</option>
+      <option value="zh2en">中 → 英</option>
+    </select>
+    <button id="btnHideShare" class="btn btn-active" title="Zoom/Meet 共享屏幕时对方看不见本窗口">🛡 投屏隐身：开</button>
+    <button id="btnShowOrig" class="btn btn-active" title="是否同时显示原文">双语原文：开</button>
+    <button id="btnFontDown" class="btn">A-</button>
+    <button id="btnFontUp" class="btn">A+</button>
+    <div class="spacer"></div>
+    <button id="btnTest" class="btn" disabled>测试一句</button>
+    <button id="btnClear" class="btn">清屏</button>
+    <button id="btnTranscript" class="btn">📄 逐字稿</button>
+    <button id="btnSettings" class="btn">⚙ 设置</button>
+  </div>
+
+  <div class="status-bar">
+    <span id="dot" class="dot"></span>
+    <span id="statusText" class="status-text">正在初始化本地 Qwen3-ASR-1.7B 语音引擎…</span>
+    <span style="font-size:11px;">音量</span>
+    <div class="meter-wrap"><div id="meterFill" class="meter-fill"></div></div>
+  </div>
+
+  <div id="feed" class="feed">
+    <div id="empty" class="empty">
+      <strong>就绪后点击左上角「▶ 开始监听」即可实时翻译 Zoom / Google Meet 会议声音</strong><br/>
+      本地 <strong>Qwen3-ASR-1.7B GPU</strong> 识音 + <strong>DeepSeek Flash</strong> 实时英译中（约 ¥0.2~0.3/小时）<br/>
+      默认开启<strong>投屏隐身</strong>（共享屏幕时对方不可见），并自动保存双语 Markdown 逐字稿到 <code>~/Documents/MeetingTranscripts/</code>。<br/>
+      可先点右上角<strong>「测试一句」</strong>立即验通完整识别与翻译链路。
+    </div>
+  </div>
+</div>
+
+<div id="drawerBackdrop" class="drawer-backdrop">
+  <div class="drawer">
+    <h3>DeepSeek 实时字幕设置</h3>
+    <div class="field">
+      <label>DeepSeek API Key（留空表示保留已保存的 Key）</label>
+      <input id="inpKey" type="password" placeholder="粘贴您的 DeepSeek sk-... API Key" autocomplete="off" />
+      <div id="keyHint" class="hint">当前状态：检查中…</div>
+    </div>
+    <div class="field">
+      <label>翻译模型</label>
+      <select id="inpModel">
+        <option value="deepseek-flash">deepseek-flash（极速省钱，推荐实时字幕）</option>
+        <option value="deepseek-v4-pro">deepseek-v4-pro（高精度，稍慢）</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>专有名词 / 行业术语词表（逗号分隔，提升识别与翻译准确度）</label>
+      <textarea id="inpGlossary" placeholder="例如：公司名、产品名、人名、ERP、MES、BOM、PO"></textarea>
+      <div class="hint">术语配置仅保存在本机 <code>~/.config/deepseek-live-caption/config.json</code>。</div>
+    </div>
+    <div class="drawer-actions">
+      <button id="btnCloseDrawer" class="btn">取消</button>
+      <button id="btnSaveDrawer" class="btn btn-start">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const post = (msg) => window.webkit?.messageHandlers?.bridge?.postMessage(msg);
+
+const state = {
+  ready: false,
+  listening: false,
+  showOriginal: true,
+  hideFromShare: true,
+  fontSize: 24,
+  cards: new Map(),
+  config: { has_key: false, key_masked: '', model: 'deepseek-flash', direction: 'en2zh', glossary: [] }
+};
+
+const $ = (id) => document.getElementById(id);
+const feed = $('feed');
+
+function setStatus(text, mode) {
+  $('statusText').textContent = text;
+  const dot = $('dot');
+  dot.className = 'dot' + (mode ? ' ' + mode : '');
+}
+
+function setMeter(level) {
+  const pct = Math.min(100, Math.max(0, Math.round(level * 450)));
+  $('meterFill').style.width = pct + '%';
+}
+
+function autoScroll() {
+  const nearBottom = (feed.scrollHeight - feed.scrollTop - feed.clientHeight) < 140;
+  if (nearBottom) feed.scrollTop = feed.scrollHeight;
+}
+
+function upsertCard(item) {
+  const empty = $('empty');
+  if (empty) empty.remove();
+
+  let el = state.cards.get(item.id);
+  if (!el) {
+    for (const old of feed.querySelectorAll('.card.latest')) old.classList.remove('latest');
+    el = document.createElement('div');
+    el.className = 'card latest';
+    el.innerHTML = `
+      <div class="meta">
+        <span class="ts"></span>
+        <span class="lat"></span>
+      </div>
+      <div class="zh pending">翻译中…</div>
+      <div class="en"></div>
+    `;
+    feed.appendChild(el);
+    state.cards.set(item.id, el);
+  }
+  el.querySelector('.ts').textContent = item.ts || '';
+  if (item.original !== undefined) {
+    const enEl = el.querySelector('.en');
+    enEl.textContent = item.original;
+    enEl.classList.toggle('hidden', !state.showOriginal);
+  }
+  if (item.translated !== undefined) {
+    const zhEl = el.querySelector('.zh');
+    zhEl.textContent = item.translated;
+    zhEl.classList.remove('pending');
+    if (item.latency_ms) {
+      el.querySelector('.lat').textContent = `· DeepSeek ${item.latency_ms}ms`;
+    }
+  }
+  autoScroll();
+}
+
+window.onNativeEvent = (ev) => {
+  if (!ev || typeof ev !== 'object') return;
+  if (ev.type === 'ready') {
+    state.ready = true;
+    $('btnToggle').disabled = false;
+    $('btnTest').disabled = false;
+    if (ev.config_public) applyPublicConfig(ev.config_public);
+    setStatus(`已就绪（本地 ${ev.model}，耗时 ${ev.load_sec}s）· 点击「开始监听」或「测试一句」`, 'ready');
+  } else if (ev.type === 'status') {
+    setStatus(ev.text, state.listening ? 'live' : (state.ready ? 'ready' : ''));
+  } else if (ev.type === 'listening') {
+    state.listening = !!ev.active;
+    const btn = $('btnToggle');
+    if (state.listening) {
+      btn.textContent = '⏹ 停止监听';
+      btn.className = 'btn btn-stop';
+      setStatus('正在实时监听并翻译…（双语逐字稿自动保存中）', 'live');
+    } else {
+      btn.textContent = '▶ 开始监听';
+      btn.className = 'btn btn-start';
+      setMeter(0);
+      setStatus('已停止监听 · 逐字稿已自动保存', 'ready');
+    }
+  } else if (ev.type === 'meter') {
+    setMeter(ev.level || 0);
+  } else if (ev.type === 'asr') {
+    upsertCard(ev);
+  } else if (ev.type === 'translation') {
+    upsertCard(ev);
+    if (!state.listening) {
+      setStatus(`翻译完成（DeepSeek ${ev.latency_ms || 0}ms）· 逐字稿已自动保存`, 'ready');
+    }
+  } else if (ev.type === 'config_saved') {
+    if (ev.config_public) applyPublicConfig(ev.config_public);
+    setStatus('设置已保存并立即生效', state.listening ? 'live' : 'ready');
+  } else if (ev.type === 'error') {
+    setStatus('⚠ ' + ev.text, '');
+  }
+};
+
+function applyPublicConfig(cfg) {
+  state.config = cfg;
+  $('selDir').value = cfg.direction || 'en2zh';
+  $('inpModel').value = cfg.model || 'deepseek-flash';
+  $('inpGlossary').value = (cfg.glossary || []).join(', ');
+  $('keyHint').textContent = cfg.has_key
+    ? `当前已配置 DeepSeek Key（${cfg.key_masked}），权限 600 仅存本机`
+    : '当前未配置 API Key，请粘贴您的 DeepSeek Key';
+}
+
+$('btnToggle').addEventListener('click', () => {
+  if (!state.ready) return;
+  post({ action: state.listening ? 'stop' : 'start', source: $('selSource').value });
+});
+
+$('selSource').addEventListener('change', () => {
+  if (state.listening) {
+    post({ action: 'restart', source: $('selSource').value });
+  }
+});
+
+$('selDir').addEventListener('change', () => {
+  post({ action: 'save_config', config: { direction: $('selDir').value } });
+});
+
+$('btnHideShare').addEventListener('click', () => {
+  state.hideFromShare = !state.hideFromShare;
+  $('btnHideShare').textContent = state.hideFromShare ? '🛡 投屏隐身：开' : '👁 投屏可见';
+  $('btnHideShare').classList.toggle('btn-active', state.hideFromShare);
+  post({ action: 'set_hide_share', value: state.hideFromShare });
+});
+
+$('btnShowOrig').addEventListener('click', () => {
+  state.showOriginal = !state.showOriginal;
+  $('btnShowOrig').textContent = state.showOriginal ? '双语原文：开' : '仅看译文';
+  $('btnShowOrig').classList.toggle('btn-active', state.showOriginal);
+  for (const el of feed.querySelectorAll('.en')) {
+    el.classList.toggle('hidden', !state.showOriginal);
+  }
+});
+
+$('btnFontDown').addEventListener('click', () => {
+  state.fontSize = Math.max(16, state.fontSize - 2);
+  document.documentElement.style.setProperty('--zh-size', state.fontSize + 'px');
+});
+
+$('btnFontUp').addEventListener('click', () => {
+  state.fontSize = Math.min(42, state.fontSize + 2);
+  document.documentElement.style.setProperty('--zh-size', state.fontSize + 'px');
+});
+
+$('btnTest').addEventListener('click', () => {
+  post({ action: 'test_sample' });
+});
+
+$('btnClear').addEventListener('click', () => {
+  state.cards.clear();
+  feed.innerHTML = '';
+});
+
+$('btnTranscript').addEventListener('click', () => {
+  post({ action: 'open_transcripts' });
+});
+
+$('btnSettings').addEventListener('click', () => {
+  $('inpKey').value = '';
+  $('drawerBackdrop').classList.add('open');
+});
+
+$('btnCloseDrawer').addEventListener('click', () => {
+  $('drawerBackdrop').classList.remove('open');
+});
+
+$('btnSaveDrawer').addEventListener('click', () => {
+  const glossary = $('inpGlossary').value
+    .split(/[,，\n]/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const cfg = {
+    model: $('inpModel').value,
+    direction: $('selDir').value,
+    glossary,
+  };
+  const newKey = $('inpKey').value.trim();
+  if (newKey) cfg.api_key = newKey;
+  post({ action: 'save_config', config: cfg });
+  $('drawerBackdrop').classList.remove('open');
+});
+
+post({ action: 'ui_ready' });
+</script>
+</body>
+</html>

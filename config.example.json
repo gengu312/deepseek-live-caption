@@ -1,0 +1,18 @@
+{
+  "api_key": "",
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com/chat/completions",
+  "direction": "en2zh",
+  "glossary": [
+    "ERP",
+    "MES",
+    "BOM",
+    "MRP",
+    "PO",
+    "Sourcing"
+  ],
+  "show_original": true,
+  "hide_from_share": true,
+  "font_size": 24,
+  "transcript_dir": "~/Documents/MeetingTranscripts"
+}
