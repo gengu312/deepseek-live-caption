@@ -117,6 +117,17 @@
   }
   select.ctrl option { background: var(--select-opt-bg); color: var(--text); }
   .spacer { flex: 1; }
+  select.ctrl-compact {
+    background: var(--btn-bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 11px;
+    outline: none;
+    max-width: 190px;
+  }
+  select.ctrl-compact option { background: var(--select-opt-bg); color: var(--text); }
   .status-bar {
     display: flex;
     align-items: center;
@@ -275,7 +286,12 @@
 
   <div class="status-bar">
     <span id="dot" class="dot"></span>
-    <span id="statusText" class="status-text">正在初始化本地 Qwen3-ASR-1.7B 语音引擎…</span>
+    <span id="statusText" class="status-text">正在初始化本地 GPU 语音识别引擎…</span>
+    <select id="selAsr" class="ctrl-compact" title="热切换本地语音识别模型（无需重启）" disabled>
+      <option value="cohere-2.0-nano">Cohere 2.0 Nano (极速)</option>
+      <option value="cohere-2.0">Cohere 2.0 (2B 英文高精)</option>
+      <option value="qwen3-asr-1.7b">Qwen3-ASR 1.7B (中文/热词)</option>
+    </select>
     <span style="font-size:11px;">音量</span>
     <div class="meter-wrap"><div id="meterFill" class="meter-fill"></div></div>
   </div>
@@ -283,9 +299,9 @@
   <div id="feed" class="feed">
     <div id="empty" class="empty">
       <strong>就绪后点击左上角「▶ 开始监听」即可实时翻译 Zoom / Google Meet 会议声音</strong><br/>
-      本地 <strong>Qwen3-ASR-1.7B GPU</strong> 识音 + <strong>DeepSeek Flash</strong> 实时英译中（约 ¥0.2~0.3/小时）<br/>
+      本地 <strong>Cohere 2.0 / Qwen3-ASR GPU</strong> 识音 + <strong>DeepSeek Flash</strong> 实时同传（约 ¥0.2~0.3/小时）<br/>
       默认开启<strong>投屏隐身</strong>（共享屏幕时对方不可见），并自动保存双语 Markdown 逐字稿到 <code>~/Documents/MeetingTranscripts/</code>。<br/>
-      可先点右上角<strong>「测试一句」</strong>立即验通完整识别与翻译链路。
+      可先点右上角<strong>「测试一句」</strong>立即验通完整识别与翻译链路，也可在状态栏随时热切换语音模型。
     </div>
   </div>
 </div>
@@ -304,6 +320,23 @@
         <option value="system">跟随系统（自动切换深浅色）</option>
         <option value="dark">深色模式（推荐会议字幕）</option>
         <option value="light">浅色模式</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>本地语音识别模型（ASR · 切换后即时热加载）</label>
+      <select id="inpAsrModel">
+        <option value="auto">自动选择（优先本机已装极速模型）</option>
+        <option value="cohere-2.0-nano">Cohere 2.0 Nano · 英文极速轻量 (554MB, ~60ms)</option>
+        <option value="cohere-2.0">Cohere 2.0 (2B) · 英文高精平衡 (2.4GB, ~130ms)</option>
+        <option value="qwen3-asr-1.7b">Qwen3-ASR 1.7B · 中文口语/方言/热词主力 (3.8GB)</option>
+      </select>
+      <div id="asrHint" class="hint">英文会议推荐 Cohere 2.0 Nano / 2.0；中文发言或强热词场景推荐 Qwen3-ASR 1.7B。</div>
+    </div>
+    <div class="field">
+      <label>语音口水词清理（仅 Cohere 2.0 系列生效）</label>
+      <select id="inpCleanMode">
+        <option value="clean">自动清理（去除 um / uh / 卡顿重复，推荐字幕）</option>
+        <option value="verbatim">逐字保留（完整记录口语原貌）</option>
       </select>
     </div>
     <div class="field">
@@ -337,7 +370,7 @@ const state = {
   theme: 'system',
   fontSize: 24,
   cards: new Map(),
-  config: { has_key: false, key_masked: '', model: 'deepseek-flash', direction: 'en2zh', theme: 'system', glossary: [] }
+  config: { has_key: false, key_masked: '', model: 'deepseek-flash', asr_model: 'auto', asr_active: '', asr_clean_mode: true, asr_presets: [], direction: 'en2zh', theme: 'system', glossary: [] }
 };
 
 const $ = (id) => document.getElementById(id);
@@ -409,12 +442,18 @@ function upsertCard(item) {
     enEl.textContent = item.original;
     enEl.classList.toggle('hidden', !state.showOriginal);
   }
+  if (item.asr_ms && item.translated === undefined) {
+    el.querySelector('.lat').textContent = `· ASR ${item.asr_ms}ms`;
+  }
   if (item.translated !== undefined) {
     const zhEl = el.querySelector('.zh');
     zhEl.textContent = item.translated;
     zhEl.classList.remove('pending');
-    if (item.latency_ms) {
-      el.querySelector('.lat').textContent = `· DeepSeek ${item.latency_ms}ms`;
+    const parts = [];
+    if (item.asr_ms) parts.push(`ASR ${item.asr_ms}ms`);
+    if (item.latency_ms) parts.push(`DeepSeek ${item.latency_ms}ms`);
+    if (parts.length) {
+      el.querySelector('.lat').textContent = '· ' + parts.join(' · ');
     }
   }
   autoScroll();
@@ -422,12 +461,19 @@ function upsertCard(item) {
 
 window.onNativeEvent = (ev) => {
   if (!ev || typeof ev !== 'object') return;
-  if (ev.type === 'ready') {
+  if (ev.type === 'asr_loading') {
+    state.ready = false;
+    $('btnToggle').disabled = true;
+    $('btnTest').disabled = true;
+    $('selAsr').disabled = true;
+    setStatus(ev.text || `正在加载 ${ev.model || ''}…`, '');
+  } else if (ev.type === 'ready') {
     state.ready = true;
     $('btnToggle').disabled = false;
     $('btnTest').disabled = false;
+    $('selAsr').disabled = false;
     if (ev.config_public) applyPublicConfig(ev.config_public);
-    setStatus(`已就绪（本地 ${ev.model}，耗时 ${ev.load_sec}s）· 点击「开始监听」或「测试一句」`, 'ready');
+    setStatus(`已就绪（本地 ${ev.model}，加载 ${ev.load_sec}s）· 点击「开始监听」或「测试一句」`, state.listening ? 'live' : 'ready');
   } else if (ev.type === 'status') {
     setStatus(ev.text, state.listening ? 'live' : (state.ready ? 'ready' : ''));
   } else if (ev.type === 'listening') {
@@ -450,7 +496,8 @@ window.onNativeEvent = (ev) => {
   } else if (ev.type === 'translation') {
     upsertCard(ev);
     if (!state.listening) {
-      setStatus(`翻译完成（DeepSeek ${ev.latency_ms || 0}ms）· 逐字稿已自动保存`, 'ready');
+      const asrPart = ev.asr_ms ? `ASR ${ev.asr_ms}ms · ` : '';
+      setStatus(`完成（${asrPart}DeepSeek ${ev.latency_ms || 0}ms）· 逐字稿已自动保存`, 'ready');
     }
   } else if (ev.type === 'config_saved') {
     if (ev.config_public) applyPublicConfig(ev.config_public);
@@ -465,7 +512,39 @@ function applyPublicConfig(cfg) {
   $('selDir').value = cfg.direction || 'en2zh';
   $('inpModel').value = cfg.model || 'deepseek-flash';
   $('inpGlossary').value = (cfg.glossary || []).join(', ');
+  $('inpCleanMode').value = cfg.asr_clean_mode === false ? 'verbatim' : 'clean';
   applyTheme(cfg.theme || 'system', false);
+
+  if (Array.isArray(cfg.asr_presets) && cfg.asr_presets.length) {
+    const selAsr = $('selAsr');
+    const inpAsr = $('inpAsrModel');
+    selAsr.innerHTML = '';
+    inpAsr.innerHTML = '<option value="auto">自动选择（优先本机已装极速模型）</option>';
+    for (const p of cfg.asr_presets) {
+      const mark = p.installed ? '✓ ' : '↓ ';
+      const opt1 = document.createElement('option');
+      opt1.value = p.id;
+      opt1.textContent = `${mark}${p.short}`;
+      selAsr.appendChild(opt1);
+
+      const opt2 = document.createElement('option');
+      opt2.value = p.id;
+      opt2.textContent = `${p.label}${p.installed ? ' [已安装]' : ' [需下载]'}`;
+      inpAsr.appendChild(opt2);
+    }
+    if (cfg.asr_active && cfg.asr_presets.some(p => p.id === cfg.asr_active)) {
+      selAsr.value = cfg.asr_active;
+    }
+    const desired = cfg.asr_model || 'auto';
+    if ([...inpAsr.options].some(o => o.value === desired)) {
+      inpAsr.value = desired;
+    }
+    const caps = [];
+    if (cfg.asr_supports_clean) caps.push('支持口水词清理');
+    if (cfg.asr_supports_hotwords) caps.push('支持术语热词声学偏置');
+    $('asrHint').textContent = `当前运行：${cfg.asr_label || cfg.asr_active || '默认'}${caps.length ? '（' + caps.join(' / ') + '）' : ''}。英文首选 Cohere 2.0；中文口语首选 Qwen3-ASR 1.7B。`;
+  }
+
   $('keyHint').textContent = cfg.has_key
     ? `当前已配置 DeepSeek Key（${cfg.key_masked}），权限 600 仅存本机`
     : '当前未配置 API Key，请粘贴您的 DeepSeek Key';
@@ -483,7 +562,17 @@ $('selSource').addEventListener('change', () => {
 });
 
 $('selDir').addEventListener('change', () => {
-  post({ action: 'save_config', config: { direction: $('selDir').value } });
+  const dir = $('selDir').value;
+  post({ action: 'save_config', config: { direction: dir } });
+  if (dir === 'zh2en' && state.config.asr_active === 'cohere-2.0-nano') {
+    setStatus('提示：中文发言推荐在右侧切换至 Qwen3-ASR 1.7B（中文口语更准）', state.listening ? 'live' : 'ready');
+  }
+});
+
+$('selAsr').addEventListener('change', () => {
+  const chosen = $('selAsr').value;
+  if (!chosen) return;
+  post({ action: 'save_config', config: { asr_model: chosen } });
 });
 
 $('btnHideShare').addEventListener('click', () => {
@@ -550,6 +639,8 @@ $('btnSaveDrawer').addEventListener('click', () => {
   applyTheme(chosenTheme, true);
   const cfg = {
     model: $('inpModel').value,
+    asr_model: $('inpAsrModel').value,
+    asr_clean_mode: $('inpCleanMode').value !== 'verbatim',
     direction: $('selDir').value,
     theme: chosenTheme,
     glossary,

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.1.0}"
 APP_NAME="DeepSeek 实时字幕.app"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 APP_PATH="$INSTALL_DIR/$APP_NAME"

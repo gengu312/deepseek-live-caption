@@ -2,6 +2,8 @@
   "api_key": "",
   "model": "deepseek-flash",
   "base_url": "https://api.deepseek.com/chat/completions",
+  "asr_model": "auto",
+  "asr_clean_mode": true,
   "direction": "en2zh",
   "theme": "system",
   "glossary": [

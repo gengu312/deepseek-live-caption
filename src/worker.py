@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Warm local Qwen3-ASR-1.7B + DeepSeek real-time meeting subtitle & transcript worker."""
+"""Warm local MLX ASR (Cohere Transcribe 2.0 / Nano / Qwen3-ASR) + DeepSeek real-time subtitle worker."""
 
 import array
 import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import gc
+import inspect
 import json
 import math
 import os
@@ -21,8 +23,33 @@ import wave
 
 SAMPLE_RATE = 16000
 CONFIG_PATH = os.path.expanduser("~/.config/deepseek-live-caption/config.json")
-DEFAULT_LOCAL_MODEL_DIR = os.path.expanduser("~/.local/share/models/asr/Qwen3-ASR-1.7B-bf16")
-DEFAULT_HF_MODEL_ID = "mlx-community/Qwen3-ASR-1.7B-bf16"
+ASR_LOCAL_ROOT = os.path.expanduser("~/.local/share/models/asr")
+
+# Built-in ASR engine presets (ordered from fastest lightweight to Chinese/hotword specialist)
+ASR_PRESETS = {
+    "cohere-2.0-nano": {
+        "label": "Cohere 2.0 Nano · 极速轻量 (554MB)",
+        "short": "Cohere 2.0 Nano",
+        "local_dir": os.path.join(ASR_LOCAL_ROOT, "cohere-transcribe-2.0-nano-8bit"),
+        "hf_id": "mlx-community/cohere-transcribe-2.0-nano-8bit",
+        "size_hint": "554 MB",
+    },
+    "cohere-2.0": {
+        "label": "Cohere 2.0 (2B) · 英文高精 (2.4GB)",
+        "short": "Cohere 2.0 (2B)",
+        "local_dir": os.path.join(ASR_LOCAL_ROOT, "cohere-transcribe-2.0-8bit"),
+        "hf_id": "mlx-community/cohere-transcribe-2.0-8bit",
+        "size_hint": "2.4 GB",
+    },
+    "qwen3-asr-1.7b": {
+        "label": "Qwen3-ASR 1.7B · 中文/方言/热词 (3.8GB)",
+        "short": "Qwen3-ASR 1.7B",
+        "local_dir": os.path.join(ASR_LOCAL_ROOT, "Qwen3-ASR-1.7B-bf16"),
+        "hf_id": "mlx-community/Qwen3-ASR-1.7B-bf16",
+        "size_hint": "3.8 GB",
+    },
+}
+AUTO_PREFERENCE = ("cohere-2.0-nano", "cohere-2.0", "qwen3-asr-1.7b")
 
 # VAD / segmentation parameters tuned for low-latency meeting speech
 SPEECH_RMS_THRESHOLD = 0.011
@@ -43,13 +70,46 @@ def emit(payload: dict) -> None:
         sys.stdout.flush()
 
 
-def resolve_model_path() -> str:
+def list_asr_presets_status() -> list[dict]:
+    items = []
+    for key in AUTO_PREFERENCE:
+        meta = ASR_PRESETS[key]
+        items.append(
+            {
+                "id": key,
+                "label": meta["label"],
+                "short": meta["short"],
+                "size_hint": meta["size_hint"],
+                "installed": os.path.isdir(meta["local_dir"]),
+            }
+        )
+    return items
+
+
+def resolve_asr_target(selected: str) -> tuple[str, str, str]:
+    """Return (effective_key, model_ref_path_or_hf_id, display_label)."""
     env_model = os.environ.get("ASR_MODEL_PATH", "").strip()
     if env_model:
-        return os.path.expanduser(env_model)
-    if os.path.isdir(DEFAULT_LOCAL_MODEL_DIR):
-        return DEFAULT_LOCAL_MODEL_DIR
-    return DEFAULT_HF_MODEL_ID
+        expanded = os.path.expanduser(env_model)
+        return "custom", expanded, os.path.basename(expanded.rstrip("/")) or expanded
+
+    key = (selected or "auto").strip()
+    if key == "auto":
+        for candidate in AUTO_PREFERENCE:
+            if os.path.isdir(ASR_PRESETS[candidate]["local_dir"]):
+                key = candidate
+                break
+        else:
+            key = "cohere-2.0-nano"
+
+    if key in ASR_PRESETS:
+        meta = ASR_PRESETS[key]
+        ref = meta["local_dir"] if os.path.isdir(meta["local_dir"]) else meta["hf_id"]
+        return key, ref, meta["short"]
+
+    expanded = os.path.expanduser(key)
+    label = os.path.basename(expanded.rstrip("/")) or key
+    return "custom", expanded, label
 
 
 def load_config() -> dict:
@@ -57,6 +117,8 @@ def load_config() -> dict:
         "api_key": "",
         "model": "deepseek-flash",
         "base_url": "https://api.deepseek.com/chat/completions",
+        "asr_model": "auto",
+        "asr_clean_mode": True,
         "direction": "en2zh",
         "theme": "system",
         "glossary": [],
@@ -102,6 +164,7 @@ class MeetingWorker:
     def __init__(self) -> None:
         self.cfg = load_config()
         self.cfg_lock = threading.Lock()
+        self.model_lock = threading.Lock()
         self.asr_queue: "queue.Queue[bytes | None]" = queue.Queue(maxsize=16)
         self.tx_pool = ThreadPoolExecutor(max_workers=2)
         self.seq = 0
@@ -110,8 +173,15 @@ class MeetingWorker:
         self.context_lock = threading.Lock()
         self.transcript_lock = threading.Lock()
         self.transcript_path = self._create_transcript_file()
+
         self.model = None
-        self.model_label = os.path.basename(resolve_model_path().rstrip("/"))
+        self.active_asr_key = "auto"
+        self.model_label = ""
+        self.model_caps = {
+            "transcript_mode": False,
+            "hotwords": False,
+            "context": False,
+        }
         self.running = True
 
         self.pre_roll: deque[bytes] = deque(maxlen=max(1, int(PRE_ROLL_SEC / 0.1)))
@@ -129,7 +199,7 @@ class MeetingWorker:
         path = os.path.join(tdir, fname)
         with open(path, "w", encoding="utf-8") as f:
             f.write(f"# 会议实时双语逐字稿（{now.strftime('%Y-%m-%d %H:%M')}）\n\n")
-            f.write("> 本地 Qwen3-ASR 语音识别 + DeepSeek 实时翻译自动记录\n\n")
+            f.write("> 本地 MLX 语音识别 + DeepSeek 实时翻译自动记录\n\n")
         return path
 
     def _append_transcript(self, ts: str, original: str, translated: str) -> None:
@@ -145,24 +215,58 @@ class MeetingWorker:
             except Exception as e:
                 emit({"type": "error", "text": f"逐字稿写入失败：{e}"})
 
-    def load_asr_model(self) -> None:
-        model_ref = resolve_model_path()
-        self.model_label = os.path.basename(model_ref.rstrip("/"))
-        emit({"type": "status", "text": f"正在加载本地 {self.model_label} GPU 语音模型…"})
-        t0 = time.time()
-        from mlx_audio.stt.utils import load_model
+    def _inspect_caps(self, model) -> dict:
+        try:
+            params = set(inspect.signature(model.generate).parameters.keys())
+        except Exception:
+            params = set()
+        return {
+            "transcript_mode": "transcript_mode" in params,
+            "hotwords": "hotwords" in params,
+            "context": "context" in params,
+        }
 
-        self.model = load_model(model_ref)
-        dt = time.time() - t0
-        emit(
-            {
-                "type": "ready",
-                "model": self.model_label,
-                "load_sec": round(dt, 2),
-                "transcript_file": self.transcript_path,
-                "config_public": self._public_config(),
-            }
+    def load_asr_model(self, requested_key: str | None = None) -> None:
+        with self.cfg_lock:
+            sel = requested_key if requested_key is not None else self.cfg.get("asr_model", "auto")
+        eff_key, model_ref, label = resolve_asr_target(sel)
+        is_local = os.path.isdir(model_ref)
+        loading_hint = (
+            f"正在加载本地 {label} GPU 语音模型…"
+            if is_local
+            else f"正在下载并加载 {label}（首次需联网下载权重）…"
         )
+        emit({"type": "asr_loading", "model": label, "asr_key": eff_key, "text": loading_hint})
+
+        t0 = time.time()
+        try:
+            import mlx.core as mx
+            from mlx_audio.stt.utils import load_model
+
+            with self.model_lock:
+                if self.model is not None:
+                    self.model = None
+                    gc.collect()
+                    mx.clear_cache()
+                loaded = load_model(model_ref)
+                self.model = loaded
+                self.active_asr_key = eff_key
+                self.model_label = label
+                self.model_caps = self._inspect_caps(loaded)
+
+            dt = time.time() - t0
+            emit(
+                {
+                    "type": "ready",
+                    "model": self.model_label,
+                    "asr_key": self.active_asr_key,
+                    "load_sec": round(dt, 2),
+                    "transcript_file": self.transcript_path,
+                    "config_public": self._public_config(),
+                }
+            )
+        except Exception as e:
+            emit({"type": "error", "text": f"加载语音模型 {label} 失败：{e}（请确认已升级 mlx-audio >= 0.6.10）"})
 
     def _public_config(self) -> dict:
         with self.cfg_lock:
@@ -172,6 +276,13 @@ class MeetingWorker:
                 "has_key": bool(k),
                 "key_masked": masked,
                 "model": self.cfg.get("model", "deepseek-flash"),
+                "asr_model": self.cfg.get("asr_model", "auto"),
+                "asr_active": self.active_asr_key,
+                "asr_label": self.model_label,
+                "asr_clean_mode": bool(self.cfg.get("asr_clean_mode", True)),
+                "asr_supports_clean": bool(self.model_caps.get("transcript_mode", False)),
+                "asr_supports_hotwords": bool(self.model_caps.get("hotwords", False)),
+                "asr_presets": list_asr_presets_status(),
                 "direction": self.cfg.get("direction", "en2zh"),
                 "theme": self.cfg.get("theme", "system"),
                 "glossary": self.cfg.get("glossary", []),
@@ -249,29 +360,54 @@ class MeetingWorker:
                 break
             self._process_pcm(item)
 
+    def _build_generate_kwargs(self, direction: str, glossary: list[str], clean_mode: bool, caps: dict) -> dict:
+        kwargs = {}
+        if direction == "en2zh":
+            kwargs["language"] = "en"
+        elif direction == "zh2en":
+            kwargs["language"] = "zh"
+        elif caps.get("transcript_mode"):
+            kwargs["language"] = "auto"
+
+        if caps.get("transcript_mode"):
+            kwargs["transcript_mode"] = "clean" if clean_mode else "verbatim"
+        if glossary:
+            if caps.get("hotwords"):
+                kwargs["hotwords"] = glossary[:30]
+            elif caps.get("context"):
+                kwargs["context"] = ", ".join(glossary[:30])
+        return kwargs
+
     def _process_pcm(self, pcm_bytes: bytes) -> None:
-        if self.model is None:
-            return
         tmp_wav = None
         try:
-            fd, tmp_wav = tempfile.mkstemp(prefix="dslc_", suffix=".wav")
-            os.close(fd)
-            write_wav(tmp_wav, pcm_bytes)
             with self.cfg_lock:
                 direction = self.cfg.get("direction", "en2zh")
                 glossary = list(self.cfg.get("glossary", []))
-            asr_lang = "en" if direction == "en2zh" else ("zh" if direction == "zh2en" else None)
-            kwargs = {}
-            if asr_lang:
-                kwargs["language"] = asr_lang
-            if glossary:
-                kwargs["context"] = ", ".join(glossary[:30])
-            try:
-                res = self.model.generate(tmp_wav, **kwargs)
-            except TypeError:
-                kwargs.pop("context", None)
-                res = self.model.generate(tmp_wav, **kwargs)
+                clean_mode = bool(self.cfg.get("asr_clean_mode", True))
 
+            t0 = time.perf_counter()
+            with self.model_lock:
+                if self.model is None:
+                    return
+                caps = dict(self.model_caps)
+                kwargs = self._build_generate_kwargs(direction, glossary, clean_mode, caps)
+
+                # Prefer zero-disk in-memory float32 waveform; fall back to temp WAV if needed
+                res = None
+                try:
+                    import numpy as np
+
+                    trimmed = pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 2)]
+                    audio_f32 = np.frombuffer(trimmed, dtype=np.int16).astype(np.float32) / 32768.0
+                    res = self.model.generate(audio_f32, **kwargs)
+                except Exception:
+                    fd, tmp_wav = tempfile.mkstemp(prefix="dslc_", suffix=".wav")
+                    os.close(fd)
+                    write_wav(tmp_wav, pcm_bytes)
+                    res = self.model.generate(tmp_wav, **kwargs)
+
+            asr_ms = int((time.perf_counter() - t0) * 1000)
             text = (getattr(res, "text", None) or str(res)).strip()
             if len(text) < 2 or not any(ch.isalnum() for ch in text):
                 return
@@ -280,8 +416,8 @@ class MeetingWorker:
                 self.seq += 1
                 item_id = self.seq
             ts = datetime.now().strftime("%H:%M:%S")
-            emit({"type": "asr", "id": item_id, "ts": ts, "original": text})
-            self.tx_pool.submit(self._translate_item, item_id, ts, text)
+            emit({"type": "asr", "id": item_id, "ts": ts, "original": text, "asr_ms": asr_ms})
+            self.tx_pool.submit(self._translate_item, item_id, ts, text, asr_ms)
         except Exception as e:
             emit({"type": "error", "text": f"本地语音识别异常：{e}"})
         finally:
@@ -291,7 +427,7 @@ class MeetingWorker:
                 except OSError:
                     pass
 
-    def _translate_item(self, item_id: int, ts: str, original: str) -> None:
+    def _translate_item(self, item_id: int, ts: str, original: str, asr_ms: int = 0) -> None:
         with self.cfg_lock:
             api_key = self.cfg.get("api_key", "").strip()
             model = self.cfg.get("model", "deepseek-flash").strip() or "deepseek-flash"
@@ -354,6 +490,7 @@ class MeetingWorker:
                     "ts": ts,
                     "original": original,
                     "translated": translated,
+                    "asr_ms": asr_ms,
                     "latency_ms": latency_ms,
                 }
             )
@@ -373,7 +510,9 @@ class MeetingWorker:
             self._append_transcript(ts, original, f"[翻译失败: {e}]")
 
     def run_test_sample(self) -> None:
-        """Generate an English speech sample via macOS say, run through local ASR + DeepSeek."""
+        """Generate a speech sample via macOS say, run through local ASR + DeepSeek."""
+        with self.cfg_lock:
+            direction = self.cfg.get("direction", "en2zh")
         emit({"type": "status", "text": f"正在运行端到端模拟测试（本地 {self.model_label} + DeepSeek）…"})
         aiff_path = None
         wav_path = None
@@ -382,11 +521,16 @@ class MeetingWorker:
             os.close(fd1)
             fd2, wav_path = tempfile.mkstemp(prefix="dslc_test_", suffix=".wav")
             os.close(fd2)
-            sample_text = (
-                "Hi team, during today's meeting we will review the Q4 production schedule, "
-                "supply chain milestones, and our ERP integration plan."
-            )
-            subprocess.run(["say", "-v", "Samantha", sample_text, "-o", aiff_path], check=True)
+            if direction == "zh2en":
+                voice = "Tingting"
+                sample_text = "今天下午我们重点复盘一下第四季度的生产排期、供应链里程碑和 ERP 集成计划。"
+            else:
+                voice = "Samantha"
+                sample_text = (
+                    "Um, hi team, during today's meeting we will review the Q4 production schedule, "
+                    "supply chain milestones, and our ERP integration plan."
+                )
+            subprocess.run(["say", "-v", voice, sample_text, "-o", aiff_path], check=True)
             subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-i", aiff_path, "-ar", "16000", "-ac", "1", wav_path],
                 check=True,
@@ -422,14 +566,34 @@ class MeetingWorker:
         elif cmd == "set_config":
             patch = obj.get("config", {})
             if isinstance(patch, dict):
+                need_reload_asr = False
+                new_asr_choice = None
                 with self.cfg_lock:
-                    for key in ("model", "direction", "theme", "glossary", "base_url", "transcript_dir"):
+                    prev_asr = self.cfg.get("asr_model", "auto")
+                    for key in (
+                        "model",
+                        "direction",
+                        "theme",
+                        "glossary",
+                        "base_url",
+                        "transcript_dir",
+                        "asr_model",
+                        "asr_clean_mode",
+                    ):
                         if key in patch:
                             self.cfg[key] = patch[key]
                     if "api_key" in patch and str(patch["api_key"]).strip():
                         self.cfg["api_key"] = str(patch["api_key"]).strip()
                     save_config(self.cfg)
+                    cur_asr = self.cfg.get("asr_model", "auto")
+                    if "asr_model" in patch and cur_asr != prev_asr:
+                        eff_new, _, _ = resolve_asr_target(cur_asr)
+                        if eff_new != self.active_asr_key or cur_asr not in ASR_PRESETS:
+                            need_reload_asr = True
+                            new_asr_choice = cur_asr
                 emit({"type": "config_saved", "config_public": self._public_config()})
+                if need_reload_asr:
+                    threading.Thread(target=self.load_asr_model, args=(new_asr_choice,), daemon=True).start()
         elif cmd == "quit":
             self.running = False
             self.asr_queue.put(None)
