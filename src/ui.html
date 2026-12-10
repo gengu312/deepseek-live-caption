@@ -518,8 +518,9 @@ function applyPublicConfig(cfg) {
   if (Array.isArray(cfg.asr_presets) && cfg.asr_presets.length) {
     const selAsr = $('selAsr');
     const inpAsr = $('inpAsrModel');
-    selAsr.innerHTML = '';
-    inpAsr.innerHTML = '<option value="auto">自动选择（优先本机已装极速模型）</option>';
+    const activeLabel = cfg.asr_label || cfg.asr_active || '默认';
+    selAsr.innerHTML = `<option value="auto">⚡ 智能调度 (${activeLabel})</option>`;
+    inpAsr.innerHTML = '<option value="auto">⚡ 智能调度（英文→Cohere Nano，中文/混说→Qwen3-ASR）</option>';
     for (const p of cfg.asr_presets) {
       const mark = p.installed ? '✓ ' : '↓ ';
       const opt1 = document.createElement('option');
@@ -532,17 +533,20 @@ function applyPublicConfig(cfg) {
       opt2.textContent = `${p.label}${p.installed ? ' [已安装]' : ' [需下载]'}`;
       inpAsr.appendChild(opt2);
     }
-    if (cfg.asr_active && cfg.asr_presets.some(p => p.id === cfg.asr_active)) {
+    const desired = cfg.asr_model || 'auto';
+    if (desired === 'auto') {
+      selAsr.value = 'auto';
+    } else if (cfg.asr_active && cfg.asr_presets.some(p => p.id === cfg.asr_active)) {
       selAsr.value = cfg.asr_active;
     }
-    const desired = cfg.asr_model || 'auto';
     if ([...inpAsr.options].some(o => o.value === desired)) {
       inpAsr.value = desired;
     }
     const caps = [];
     if (cfg.asr_supports_clean) caps.push('支持口水词清理');
     if (cfg.asr_supports_hotwords) caps.push('支持术语热词声学偏置');
-    $('asrHint').textContent = `当前运行：${cfg.asr_label || cfg.asr_active || '默认'}${caps.length ? '（' + caps.join(' / ') + '）' : ''}。英文首选 Cohere 2.0；中文口语首选 Qwen3-ASR 1.7B。`;
+    const modeTag = desired === 'auto' ? '智能调度中 · ' : '手动锁定 · ';
+    $('asrHint').textContent = `${modeTag}当前运行：${activeLabel}${caps.length ? '（' + caps.join(' / ') + '）' : ''}。英文自动走 Cohere 2.0 Nano，中文/混说自动切 Qwen3-ASR 1.7B。`;
   }
 
   $('keyHint').textContent = cfg.has_key
@@ -564,8 +568,8 @@ $('selSource').addEventListener('change', () => {
 $('selDir').addEventListener('change', () => {
   const dir = $('selDir').value;
   post({ action: 'save_config', config: { direction: dir } });
-  if (dir === 'zh2en' && state.config.asr_active === 'cohere-2.0-nano') {
-    setStatus('提示：中文发言推荐在右侧切换至 Qwen3-ASR 1.7B（中文口语更准）', state.listening ? 'live' : 'ready');
+  if (dir === 'zh2en' && state.config.asr_model !== 'auto' && state.config.asr_active === 'cohere-2.0-nano') {
+    setStatus('提示：中文发言推荐切换至「⚡ 智能调度」或「Qwen3-ASR 1.7B」', state.listening ? 'live' : 'ready');
   }
 });
 

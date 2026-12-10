@@ -49,6 +49,11 @@ ASR_PRESETS = {
         "size_hint": "3.8 GB",
     },
 }
+AUTO_PREFERENCE_BY_DIR = {
+    "en2zh": ("cohere-2.0-nano", "cohere-2.0", "qwen3-asr-1.7b"),
+    "zh2en": ("qwen3-asr-1.7b", "cohere-2.0", "cohere-2.0-nano"),
+    "auto2zh": ("qwen3-asr-1.7b", "cohere-2.0", "cohere-2.0-nano"),
+}
 AUTO_PREFERENCE = ("cohere-2.0-nano", "cohere-2.0", "qwen3-asr-1.7b")
 
 # VAD / segmentation parameters tuned for low-latency meeting speech
@@ -86,8 +91,14 @@ def list_asr_presets_status() -> list[dict]:
     return items
 
 
-def resolve_asr_target(selected: str) -> tuple[str, str, str]:
-    """Return (effective_key, model_ref_path_or_hf_id, display_label)."""
+def resolve_asr_target(selected: str, direction: str = "en2zh") -> tuple[str, str, str]:
+    """Return (effective_key, model_ref_path_or_hf_id, display_label).
+
+    When selected == 'auto', smart-routes by translation direction:
+      - en2zh   -> prefer Cohere 2.0 Nano (fastest English) -> Cohere 2.0 -> Qwen3-ASR 1.7B
+      - zh2en   -> prefer Qwen3-ASR 1.7B (best Chinese oral/hotwords) -> Cohere 2.0 -> Nano
+      - auto2zh -> prefer Qwen3-ASR 1.7B (best code-switching) -> Cohere 2.0 -> Nano
+    """
     env_model = os.environ.get("ASR_MODEL_PATH", "").strip()
     if env_model:
         expanded = os.path.expanduser(env_model)
@@ -95,7 +106,8 @@ def resolve_asr_target(selected: str) -> tuple[str, str, str]:
 
     key = (selected or "auto").strip()
     if key == "auto":
-        for candidate in AUTO_PREFERENCE:
+        prefs = AUTO_PREFERENCE_BY_DIR.get(direction, AUTO_PREFERENCE)
+        for candidate in prefs:
             if os.path.isdir(ASR_PRESETS[candidate]["local_dir"]):
                 key = candidate
                 break
@@ -226,10 +238,11 @@ class MeetingWorker:
             "context": "context" in params,
         }
 
-    def load_asr_model(self, requested_key: str | None = None) -> None:
+    def load_asr_model(self, requested_key: str | None = None, direction: str | None = None) -> None:
         with self.cfg_lock:
             sel = requested_key if requested_key is not None else self.cfg.get("asr_model", "auto")
-        eff_key, model_ref, label = resolve_asr_target(sel)
+            cur_dir = direction if direction is not None else self.cfg.get("direction", "en2zh")
+        eff_key, model_ref, label = resolve_asr_target(sel, cur_dir)
         is_local = os.path.isdir(model_ref)
         loading_hint = (
             f"正在加载本地 {label} GPU 语音模型…"
@@ -568,8 +581,10 @@ class MeetingWorker:
             if isinstance(patch, dict):
                 need_reload_asr = False
                 new_asr_choice = None
+                new_dir_choice = None
                 with self.cfg_lock:
                     prev_asr = self.cfg.get("asr_model", "auto")
+                    prev_dir = self.cfg.get("direction", "en2zh")
                     for key in (
                         "model",
                         "direction",
@@ -586,14 +601,22 @@ class MeetingWorker:
                         self.cfg["api_key"] = str(patch["api_key"]).strip()
                     save_config(self.cfg)
                     cur_asr = self.cfg.get("asr_model", "auto")
-                    if "asr_model" in patch and cur_asr != prev_asr:
-                        eff_new, _, _ = resolve_asr_target(cur_asr)
-                        if eff_new != self.active_asr_key or cur_asr not in ASR_PRESETS:
+                    cur_dir = self.cfg.get("direction", "en2zh")
+                    if ("asr_model" in patch and cur_asr != prev_asr) or (
+                        cur_asr == "auto" and "direction" in patch and cur_dir != prev_dir
+                    ):
+                        eff_new, _, _ = resolve_asr_target(cur_asr, cur_dir)
+                        if eff_new != self.active_asr_key or (cur_asr not in ASR_PRESETS and cur_asr != "auto"):
                             need_reload_asr = True
                             new_asr_choice = cur_asr
+                            new_dir_choice = cur_dir
                 emit({"type": "config_saved", "config_public": self._public_config()})
                 if need_reload_asr:
-                    threading.Thread(target=self.load_asr_model, args=(new_asr_choice,), daemon=True).start()
+                    threading.Thread(
+                        target=self.load_asr_model,
+                        args=(new_asr_choice, new_dir_choice),
+                        daemon=True,
+                    ).start()
         elif cmd == "quit":
             self.running = False
             self.asr_queue.put(None)
